@@ -3,12 +3,13 @@ name: Native builds
 on:
   push:
     branches: ['ci/native-builds-*']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
         description: Release label (existing GitHub releases are never modified)
         required: true
-        default: v0.5.0
+        default: v0.5.1
         type: string
 
 permissions:
@@ -36,7 +37,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 110
     env:
-      RELEASE_VERSION: ${{ inputs.version || 'v0.5.0' }}
+      RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || 'v0.5.1' }}
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/build/playwright-browsers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,3 +169,51 @@ jobs:
             build/installer-smoke/**/*.threads.log
           if-no-files-found: ignore
           retention-days: 3
+
+  release:
+    name: Publish release · ${{ github.ref_name }}
+    needs: package
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download checked installers
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: Installers-*
+          path: release-assets
+          merge-multiple: true
+      - name: Download checked portable archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: Portable-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(
+            release-assets/*-Setup.exe
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.dmg
+            release-assets/*.pkg
+          )
+          if (( ${#files[@]} == 0 )); then
+            echo "No checked release assets found." >&2
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+          flags=(--verify-tag --generate-notes --title "$TAG")
+          if [[ "$TAG" =~ [0-9](a|b|rc)[0-9]*$ ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${files[@]}" "${flags[@]}"

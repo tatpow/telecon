@@ -1,6 +1,9 @@
+import re
 import unittest
+from pathlib import Path
 
 from build_windows import windows_version
+from version import APP_VERSION
 
 
 class BuildVersionTests(unittest.TestCase):
@@ -21,6 +24,23 @@ class BuildVersionTests(unittest.TestCase):
         for label in ("../v0.2.0b", "v0.2", "v0.2.0beta", "v0.2.0b/1", "1.2.3.65536", "v65536.0.0"):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 windows_version(label)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_build_workflow_triggers_on_tags_and_matches_app_version(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        default_match = re.search(r"^\s*default:\s*(\S+)\s*$", workflow, re.MULTILINE)
+        self.assertIsNotNone(default_match)
+        self.assertEqual(default_match.group(1), APP_VERSION)
+        self.assertIn("\npermissions:\n  contents: read\n", workflow)
+        self.assertIn("tags: ['v*']", workflow)
+        self.assertIn("github.ref_type == 'tag' && github.ref_name", workflow)
+        self.assertIn("\n  release:\n", workflow)
+        self.assertIn("needs: package", workflow)
+        self.assertIn("if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')", workflow)
+        self.assertRegex(workflow, r"uses:\s+actions/download-artifact@[0-9a-f]{40}\b")
+        self.assertIn('gh release create "$TAG"', workflow)
+        self.assertIn("--verify-tag", workflow)
 
 
 if __name__ == "__main__":

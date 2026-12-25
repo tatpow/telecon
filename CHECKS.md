@@ -1,5 +1,20 @@
 # Проверки Телекона
 
+## CI: автоматическая сборка и публикация релиза по тегу v* — 25 декабря 2026
+
+- В `.github/workflows/build.yml` добавлен триггер `on.push.tags: ['v*']` и вычисление
+  `RELEASE_VERSION` из `github.ref_name` при запуске по тегу.
+- По умолчанию синхронизирована версия `v0.5.1` в `version.py`, `build.yml` и `AGENTS.md`.
+- Добавлен финальный job `release` (`needs: package`, только для тегов `v*`), с правами
+  `contents: write` только на этом шаге (сборочные job остаются `contents: read`).
+  Используется pinned `actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131` (v7.0.0)
+  и `gh release create "$TAG" ... --verify-tag --generate-notes --title "$TAG"` (с `--prerelease` для `a`/`b`/`rc`).
+- В `tests/test_build_windows.py` добавлен `ReleaseWorkflowTests` (проверка синхронности версии,
+  триггера по тегам, прав, pinned SHA и `--verify-tag`).
+- Локально проверены: разбор YAML (`yaml.safe_load`), `py_compile`, а также 63/63 unit-тестов
+  (`test_build_windows`, `test_build_desktop`, `test_posix_installers`, `test_installer`, `test_integrations`).
+  Фактическая публикация GitHub Release будет подтверждена при отправке первого тега `v0.5.1`.
+
 ## Телемост: CallKit Shadow DOM и skip_app=1 — 25 декабря 2026
 
 - Живая проверка в чистом временном профиле Playwright на `https://telemost.yandex.ru/j/63315306026852`

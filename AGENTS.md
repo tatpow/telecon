@@ -197,9 +197,11 @@ below are reference documentation, not a requirement to execute them every turn.
 - Native installers are a second stage after checked payloads: `build_installer.py`
   creates Windows Setup; `build_posix_installers.py` creates Linux DEB/RPM and
   macOS DMG/PKG. Never run local release packaging without a current explicit request.
-  Keep defaults in `version.py` and workflow_dispatch synchronized (v0.5.0).
+  Keep defaults in `version.py` and workflow_dispatch synchronized (v0.5.1).
   Publish separate `Installers-*` and `Portable-*` Actions artifacts only after
-  native installation/runtime/removal checks. Do not publish releases automatically.
+  native installation/runtime/removal checks. Publish GitHub Releases only from
+  the tag-triggered `release` job on `v*` tags after all native platform checks
+  pass; never overwrite existing releases or publish on branch pushes.
   DEB/RPM own /opt/telecon, a launcher and system menu/icon files; never user homes.
   Declare QtWebEngine's libatomic.so.1 dependency in the packages (DEB libatomic1,
   RPM libatomic); never mask missing runtime dependencies by adding them only to QA containers.
@@ -213,7 +215,7 @@ below are reference documentation, not a requirement to execute them every turn.
   refuse an existing app. Users remove the .app after gracefully exiting it.
   On all platforms preserve calendars, browser profiles and videos on uninstall.
 
-- Use the release version requested by the maintainer (current release: v0.5.0).
+- Use the release version requested by the maintainer (current release: v0.5.1).
   Animate finite dialog/card/tab
   transitions without replaying unchanged cards on polling. Respect reduced motion
   in JavaScript and CSS, including dialog backdrops; preserve Escape and focus return.
@@ -225,9 +227,11 @@ below are reference documentation, not a requirement to execute them every turn.
   Keep detailed settings in `docs/USER_GUIDE.md` and contributor guidance in
   `CONTRIBUTING.md`; AI-assisted contributions are welcome with honest verification.
 - `.github/workflows/ci.yml` checks branch pushes/PRs on native Linux, Windows and both Mac
-  architectures. `build.yml` builds on manual dispatch and initial-review branches
-  `ci/native-builds-*`. Use read-only permissions, pinned official actions and
-  no secrets, profile data, automatic tags or release publication. Keep Checks
+  architectures. `build.yml` builds on `v*` tags, manual dispatch and
+  initial-review branches `ci/native-builds-*`. Keep top-level permissions
+  read-only, use pinned official actions and no extra secrets or profile data;
+  grant `contents: write` only to the final `release` job on `v*` tags with
+  `--verify-tag` (never create tags automatically). Keep Checks
   restricted to branch pushes (all branch names), PRs and manual dispatch; creating
   a release tag must not trigger duplicate unit-check runs.
 - `build_desktop.py` builds natively on Linux x64 / macOS arm64 or x64. Copy Chromium,
