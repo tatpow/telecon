@@ -51,7 +51,7 @@ class FakeScope:
         return FakeLocator(self, selector)
 
     def get_by_text(self, text, exact=False):
-        return FakeLocator(self, "error-title" if text == integrations.MEDIA_ERROR_TITLE else "unknown-text")
+        return FakeLocator(self, "error-title" if text in integrations.MEDIA_ERROR_TITLES else "unknown-text")
 
     def get_by_role(self, role, name=None, exact=False):
         return FakeLocator(self, "ack" if role == "button" and name == "Понятно" else "unknown-role")
@@ -109,7 +109,7 @@ class IntegrationTests(unittest.TestCase):
         integrations._ensure_media_off(
             scope, integrations.MUTE_CAMERA_SELECTORS, integrations.CAMERA_ALREADY_OFF_SELECTORS, "камера"
         )
-        self.assertEqual(scope.clicked, [*integrations.MUTE_MIC_SELECTORS, *integrations.MUTE_CAMERA_SELECTORS])
+        self.assertEqual(scope.clicked, [integrations.MUTE_MIC_SELECTORS[0], integrations.MUTE_CAMERA_SELECTORS[0]])
 
     def test_unknown_device_state_cancels_join(self):
         scope = FakeScope()
@@ -209,7 +209,7 @@ class IntegrationTests(unittest.TestCase):
         ):
             integrations._mute_devices_stably(scope)
         self.assertGreaterEqual(clock[0], 1.8)
-        self.assertEqual(scope.clicked, [*integrations.MUTE_MIC_SELECTORS, *integrations.MUTE_CAMERA_SELECTORS])
+        self.assertEqual(scope.clicked, [integrations.MUTE_MIC_SELECTORS[0], integrations.MUTE_CAMERA_SELECTORS[0]])
 
     def test_join_uses_verified_iframe_and_confirms_media_again_after_join(self):
         lecture = make_lecture()
@@ -495,6 +495,295 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "уже используется"):
                 integrations.prepare_browser_profile(make_lecture().url)
             start.assert_not_called()
+
+    def test_meeting_navigation_url_adds_skip_app_without_duplicating(self):
+        self.assertEqual(
+            integrations._meeting_navigation_url("https://telemost.yandex.ru/j/42574758760781"),
+            "https://telemost.yandex.ru/j/42574758760781?skip_app=1",
+        )
+        self.assertEqual(
+            integrations._meeting_navigation_url("https://telemost.yandex.ru/j/42574758760781?lang=ru"),
+            "https://telemost.yandex.ru/j/42574758760781?lang=ru&skip_app=1",
+        )
+        self.assertEqual(
+            integrations._meeting_navigation_url("https://telemost.yandex.ru/j/42574758760781?skip_app=0&lang=ru"),
+            "https://telemost.yandex.ru/j/42574758760781?lang=ru&skip_app=1",
+        )
+        already = "https://telemost.yandex.ru/j/42574758760781?skip_app=1&lang=ru"
+        self.assertEqual(integrations._meeting_navigation_url(already), already)
+
+    def test_join_navigates_with_skip_app_flag(self):
+        meeting = FakeScope()
+        meeting.set_media(mic=False, camera=False)
+        meeting.visible[integrations.JOIN_SELECTORS[0]] = True
+        page = Mock()
+        page.is_closed.return_value = False
+        page.get_by_role.return_value.first.is_visible.return_value = False
+        context = Mock(pages=[page])
+        with tempfile.TemporaryDirectory() as temporary_dir, \
+                patch.object(integrations, "_start_playwright", return_value=Mock()), \
+                patch.object(integrations, "_launch_browser_context", return_value=context), \
+                patch.object(integrations, "_wait_for_meeting_frame", return_value=meeting), \
+                patch.object(integrations, "user_data_dir", return_value=Path(temporary_dir)), \
+                patch.object(integrations, "_mute_devices_stably"):
+            integrations._join_telemost(make_lecture())
+        page.goto.assert_called_once_with(
+            "https://telemost.yandex.ru/j/42574758760781?skip_app=1",
+            wait_until="domcontentloaded",
+            timeout=15_000,
+        )
+
+    def test_muted_preview_redirects_fetch_bootstrap_and_ignores_other_resources(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        context = Mock()
+        integrations._configure_muted_preview(context, make_lecture().url)
+        handler = context.route.call_args.args[1]
+        route = Mock()
+        route.request.method = "GET"
+        route.request.is_navigation_request.return_value = False
+        route.request.resource_type = "fetch"
+        route.request.url = "https://telemost.yandex.ru/private-join/42574758760781?callkit_bootstrap=1&mic=on&camera=on"
+        handler(route)
+        target = route.fulfill.call_args.kwargs["headers"]["location"]
+        self.assertEqual(
+            parse_qs(urlsplit(target).query),
+            {"callkit_bootstrap": ["1"], "mic": ["off"], "camera": ["off"]},
+        )
+        route.fulfill.assert_called_once()
+        route.continue_.assert_not_called()
+
+        for resource_type, url in (
+            ("script", "https://telemost.yandex.ru/private-join/42574758760781?mic=on&camera=on"),
+            ("image", "https://telemost.yandex.ru/private-join/42574758760781?mic=on&camera=on"),
+            ("fetch", "https://telemost.yandex.ru/private-join/other?callkit_bootstrap=1&mic=on&camera=on"),
+        ):
+            route.reset_mock()
+            route.request.resource_type = resource_type
+            route.request.url = url
+            handler(route)
+            route.continue_.assert_called_once()
+            route.fulfill.assert_not_called()
+
+    def test_wait_for_meeting_frame_returns_callkit_container_without_iframe(self):
+        container = FakeScope()
+        outer = FakeScope()
+        outer.visible[integrations.MEETING_CONTAINER_SELECTOR] = True
+        page = Mock()
+        page.is_closed.return_value = False
+
+        def locate(selector):
+            if selector == integrations.MEETING_CONTAINER_SELECTOR:
+                locator = Mock()
+                locator.first = container
+                container.is_visible = lambda: True
+                return locator
+            return outer.locator(selector)
+
+        page.locator.side_effect = locate
+        self.assertIs(integrations._wait_for_meeting_frame(page), container)
+        page.frame_locator.assert_not_called()
+
+    def test_outer_shell_call_controls_are_not_join_evidence_with_callkit_container(self):
+        container = FakeScope()
+        container.set_media(mic=False, camera=False)
+        container.visible[integrations.JOIN_SELECTORS[0]] = True
+        outer = FakeScope()
+        outer.visible[integrations.MEETING_CONTAINER_SELECTOR] = True
+        outer.visible[integrations.JOINED_SELECTORS[0]] = True
+        page = Mock()
+        page.is_closed.return_value = False
+        page.get_by_role.return_value.first.is_visible.return_value = False
+
+        def locate(selector):
+            if selector == integrations.MEETING_CONTAINER_SELECTOR:
+                locator = Mock()
+                locator.first = container
+                container.is_visible = lambda: True
+                return locator
+            return outer.locator(selector)
+
+        page.locator.side_effect = locate
+        context = Mock(pages=[page])
+        playwright = Mock()
+        real_wait = integrations._wait_visible
+
+        def wait(scope, selectors, timeout_ms, cancel_event=None):
+            if selectors == integrations.JOINED_SELECTORS:
+                return None
+            return real_wait(scope, selectors, 0, cancel_event)
+
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            with (
+                patch.object(integrations, "_start_playwright", return_value=playwright),
+                patch.object(integrations, "_launch_browser_context", return_value=context),
+                patch.object(integrations, "user_data_dir", return_value=Path(temporary_dir)),
+                patch.object(integrations, "_mute_devices_stably"),
+                patch.object(integrations, "_wait_visible", side_effect=wait),
+                self.assertRaisesRegex(RuntimeError, "не подтвердил вход"),
+            ):
+                integrations._join_telemost(make_lecture())
+        context.close.assert_called_once()
+        playwright.stop.assert_called_once()
+
+    def test_combined_media_error_is_acknowledged_and_unrelated_modal_is_ignored(self):
+        combined_title = "Включить видео или микрофон не удалось"
+
+        class ExactTextScope:
+            def __init__(self, visible_text):
+                self.visible_text = visible_text
+                self.clicked = []
+
+            def get_by_text(self, text, exact=False):
+                loc = Mock()
+                loc.first.is_visible.return_value = text == self.visible_text
+                return loc
+
+            def get_by_role(self, role, name=None, exact=False):
+                loc = Mock()
+                loc.first.is_visible.return_value = role == "button" and name == "Понятно"
+                loc.first.click.side_effect = lambda **_kwargs: self.clicked.append(name)
+                return loc
+
+        combined = ExactTextScope(combined_title)
+        self.assertTrue(integrations._dismiss_media_error(combined))
+        self.assertEqual(combined.clicked, ["Понятно"])
+
+        unrelated = ExactTextScope("Другое окно")
+        self.assertFalse(integrations._dismiss_media_error(unrelated))
+        self.assertEqual(unrelated.clicked, [])
+
+    def test_aria_label_fallbacks_work_without_clicking_turn_on_buttons(self):
+        scope = FakeScope()
+        mic_off_fb = integrations.MUTE_MIC_SELECTORS[1]
+        cam_off_fb = integrations.MUTE_CAMERA_SELECTORS[1]
+        mic_on_fb = integrations.MIC_ALREADY_OFF_SELECTORS[1]
+        cam_on_fb = integrations.CAMERA_ALREADY_OFF_SELECTORS[1]
+        scope.visible[mic_off_fb] = True
+        scope.visible[cam_off_fb] = True
+
+        original_click = FakeLocator.click
+
+        def click_with_fallback(locator, **kwargs):
+            if locator.selector == mic_off_fb:
+                scope.clicked.append(locator.selector)
+                scope.visible[mic_off_fb] = False
+                scope.visible[mic_on_fb] = True
+                return None
+            if locator.selector == cam_off_fb:
+                scope.clicked.append(locator.selector)
+                scope.visible[cam_off_fb] = False
+                scope.visible[cam_on_fb] = True
+                return None
+            return original_click(locator, **kwargs)
+
+        with patch.object(FakeLocator, "click", click_with_fallback):
+            integrations._ensure_media_off(
+                scope, integrations.MUTE_MIC_SELECTORS, integrations.MIC_ALREADY_OFF_SELECTORS, "микрофон"
+            )
+            integrations._ensure_media_off(
+                scope, integrations.MUTE_CAMERA_SELECTORS, integrations.CAMERA_ALREADY_OFF_SELECTORS, "камера"
+            )
+            self.assertEqual(scope.clicked, [mic_off_fb, cam_off_fb])
+            integrations._ensure_media_off(
+                scope, integrations.MUTE_MIC_SELECTORS, integrations.MIC_ALREADY_OFF_SELECTORS, "микрофон"
+            )
+            integrations._ensure_media_off(
+                scope, integrations.MUTE_CAMERA_SELECTORS, integrations.CAMERA_ALREADY_OFF_SELECTORS, "камера"
+            )
+        self.assertEqual(scope.clicked, [mic_off_fb, cam_off_fb])
+
+    def test_wait_for_meeting_frame_retries_continue_click_and_uses_bridge_fallback(self):
+        outer = FakeScope()
+        outer.visible[integrations.CONTINUE_SELECTORS[0]] = True
+        bridge = FakeScope()
+        page = Mock()
+        page.is_closed.return_value = False
+        page.get_by_role.return_value.first.is_visible.return_value = False
+        bridge_selector = integrations.MEETING_CONTAINER_SELECTORS[1]
+
+        def locate(selector):
+            if selector == bridge_selector and outer.visible.get(bridge_selector, False):
+                locator = Mock()
+                locator.first = bridge
+                bridge.is_visible = lambda: True
+                return locator
+            return outer.locator(selector)
+
+        page.locator.side_effect = locate
+        original_click = FakeLocator.click
+        attempts = []
+
+        def flaky_click(locator, **kwargs):
+            if locator.selector == integrations.CONTINUE_SELECTORS[0] and not attempts:
+                attempts.append(True)
+                raise PlaywrightTimeoutError("Overlay rerendered")
+            outer.visible[bridge_selector] = True
+            return original_click(locator, **kwargs)
+
+        with patch.object(FakeLocator, "click", flaky_click), patch.object(integrations, "_wait"):
+            self.assertIs(integrations._wait_for_meeting_frame(page), bridge)
+        self.assertEqual(outer.clicked, [integrations.CONTINUE_SELECTORS[0]])
+
+    def test_join_retries_goto_once_on_timeout(self):
+        meeting = FakeScope()
+        meeting.set_media(mic=False, camera=False)
+        meeting.visible[integrations.JOIN_SELECTORS[0]] = True
+        page = Mock()
+        page.is_closed.return_value = False
+        page.get_by_role.return_value.first.is_visible.return_value = False
+        page.goto.side_effect = [PlaywrightTimeoutError("slow network"), None]
+        context = Mock(pages=[page])
+        statuses = []
+        with tempfile.TemporaryDirectory() as temporary_dir, \
+                patch.object(integrations, "_start_playwright", return_value=Mock()), \
+                patch.object(integrations, "_launch_browser_context", return_value=context), \
+                patch.object(integrations, "_wait_for_meeting_frame", return_value=meeting), \
+                patch.object(integrations, "user_data_dir", return_value=Path(temporary_dir)), \
+                patch.object(integrations, "_mute_devices_stably"):
+            integrations._join_telemost(make_lecture(), status_callback=statuses.append)
+        self.assertEqual(page.goto.call_count, 2)
+        self.assertTrue(any("повторно загружаю" in s for s in statuses))
+
+    def test_run_lecture_tolerates_brief_missing_joined_control_and_aborts_after_grace(self):
+        now = datetime.now()
+        lecture = Lecture(7, "Лекция", "https://telemost.yandex.ru/j/42574758760781", now, now + timedelta(seconds=30))
+        page = Mock()
+        page.is_closed.return_value = False
+        meeting = FakeScope()
+        playwright = Mock()
+        context = Mock()
+        mono = [100.0]
+        clock_now = [now]
+
+        def advance(_event, seconds):
+            mono[0] += seconds
+            clock_now[0] += timedelta(seconds=seconds)
+            if mono[0] >= 102.0:
+                meeting.visible[integrations.JOINED_SELECTORS[0]] = True
+
+        with patch.object(integrations, "_join_telemost", return_value=(playwright, context, page, meeting)), \
+                patch.object(integrations, "_wait", side_effect=advance), \
+                patch.object(integrations.time, "monotonic", side_effect=lambda: mono[0]), \
+                patch.object(integrations, "datetime") as mock_dt:
+            mock_dt.now.side_effect = lambda tz=None: clock_now[0]
+            self.assertIsNone(integrations.run_lecture(lecture, {"recording_enabled": False}))
+
+        mono[0] = 200.0
+        clock_now[0] = now
+        meeting.visible.clear()
+
+        def advance_disconnected(_event, seconds):
+            mono[0] += seconds
+            clock_now[0] += timedelta(seconds=seconds)
+
+        with patch.object(integrations, "_join_telemost", return_value=(playwright, context, page, meeting)), \
+                patch.object(integrations, "_wait", side_effect=advance_disconnected), \
+                patch.object(integrations.time, "monotonic", side_effect=lambda: mono[0]), \
+                patch.object(integrations, "datetime") as mock_dt:
+            mock_dt.now.side_effect = lambda tz=None: clock_now[0]
+            with self.assertRaisesRegex(RuntimeError, "Соединение с Телемостом прервано"):
+                integrations.run_lecture(lecture, {"recording_enabled": False})
 
 
 if __name__ == "__main__":

@@ -19,21 +19,53 @@ from storage import Lecture, TELEMOST_HOME_URL, user_data_dir, validate_telemost
 from recording import FFmpegRecorder, browser_target, check_recorder, target_minimized
 
 
-# Checked in the user-provided Telemost meeting on 2026-10-16. The outer
-# Telemost shell already shows call controls before joining: only controls
-# inside private-join iframe establish the actual meeting state.
+# Checked in the user-provided Telemost meeting on 2026-10-16 and updated on
+# 2026-12-25. Telemost now bootstraps CallKit via fetch (callkit_bootstrap=1)
+# and renders meeting controls inside a Shadow DOM host rather than an iframe.
+# The outer Telemost shell already shows call controls before joining: only
+# controls inside the CallKit container (or legacy private-join iframe)
+# establish the actual meeting state.
 CONTINUE_SELECTORS = (
+    "[data-testid='meeting-continue-in-browser-continue']",
     "[data-testid='orb-button']:has-text('Продолжить в браузере')",
     "button:has-text('Продолжить в браузере')",
 )
 MEETING_FRAME_SELECTOR = 'iframe[src*="telemost.yandex.ru/private-join/"]'
-MUTE_MIC_SELECTORS = ("[data-testid='turn-off-mic-button']",)
-MUTE_CAMERA_SELECTORS = ("[data-testid='turn-off-camera-button']",)
-MIC_ALREADY_OFF_SELECTORS = ("[data-testid='turn-on-mic-button']",)
-CAMERA_ALREADY_OFF_SELECTORS = ("[data-testid='turn-on-camera-button']",)
-JOIN_SELECTORS = ("[data-testid='enter-conference-button']",)
-JOINED_SELECTORS = ("[data-testid='end-call-alt-button']",)
+MEETING_CONTAINER_SELECTOR = "[data-telemost-callkit-container]"
+MEETING_CONTAINER_SELECTORS = (
+    MEETING_CONTAINER_SELECTOR,
+    "[data-telemost-call-kit-bridge]",
+)
+MUTE_MIC_SELECTORS = (
+    "[data-testid='turn-off-mic-button']",
+    "button[aria-label='Выключить микрофон']",
+)
+MUTE_CAMERA_SELECTORS = (
+    "[data-testid='turn-off-camera-button']",
+    "button[aria-label='Выключить камеру']",
+)
+MIC_ALREADY_OFF_SELECTORS = (
+    "[data-testid='turn-on-mic-button']",
+    "button[aria-label='Включить микрофон']",
+)
+CAMERA_ALREADY_OFF_SELECTORS = (
+    "[data-testid='turn-on-camera-button']",
+    "button[aria-label='Включить камеру']",
+)
+JOIN_SELECTORS = (
+    "[data-testid='enter-conference-button']",
+    "button:has-text('Подключиться')",
+)
+JOINED_SELECTORS = (
+    "[data-testid='end-call-alt-button']",
+    "button[aria-label='Выйти из встречи']",
+)
+DISCONNECT_GRACE_SECONDS = 12.0
 MEDIA_ERROR_TITLE = "Включить видео не удалось"
+MEDIA_ERROR_TITLES = (
+    MEDIA_ERROR_TITLE,
+    "Включить видео или микрофон не удалось",
+)
 
 StatusCallback = Callable[[str], None]
 _PROFILE_LOCK = threading.Lock()
@@ -78,6 +110,17 @@ def _launch_browser_context(playwright, profile: Path):
     )
 
 
+def _meeting_navigation_url(meeting_url: str) -> str:
+    """Open the configured Telemost meeting in the browser without desktop deeplinks."""
+    parsed = urlsplit(meeting_url)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    if any(key == "skip_app" and value == "1" for key, value in query):
+        return meeting_url
+    query = [(key, value) for key, value in query if key != "skip_app"]
+    query.append(("skip_app", "1"))
+    return urlunsplit(parsed._replace(query=urlencode(query)))
+
+
 def _configure_muted_preview(context, meeting_url: str) -> None:
     """Start this meeting's observed private-join screen with real devices off."""
     meeting_path = "/private-join/" + urlsplit(meeting_url).path.rstrip("/").rsplit("/", 1)[1]
@@ -85,7 +128,11 @@ def _configure_muted_preview(context, meeting_url: str) -> None:
     def muted_preview(route):
         request = route.request
         parsed = urlsplit(request.url)
-        if (request.method != "GET" or not request.is_navigation_request()
+        is_preview_request = (
+            request.is_navigation_request()
+            or getattr(request, "resource_type", None) in ("fetch", "xhr")
+        )
+        if (request.method != "GET" or not is_preview_request
                 or parsed.hostname != "telemost.yandex.ru"
                 or parsed.scheme != "https" or parsed.path.rstrip("/") != meeting_path):
             route.continue_()
@@ -178,10 +225,12 @@ def _click_first(
 
 
 def _dismiss_media_error(scope) -> bool:
-    # Only acknowledge the device error observed in the user's screenshot.
+    # Only acknowledge the device error observed in Telemost.
     # Never dismiss arbitrary dialogs, login prompts, or organizer approvals.
-    title = scope.get_by_text(MEDIA_ERROR_TITLE, exact=True).first
-    if title.is_visible() is not True:
+    if not any(
+        scope.get_by_text(title, exact=True).first.is_visible() is True
+        for title in MEDIA_ERROR_TITLES
+    ):
         return False
     button = scope.get_by_role("button", name="Понятно", exact=True).first
     if not button.is_visible():
@@ -294,12 +343,18 @@ def _wait_for_meeting_frame(page, cancel_event: threading.Event | None = None):
             raise RuntimeError("Окно Телемоста было закрыто.")
         if _first_visible(page, (MEETING_FRAME_SELECTOR,)) is not None:
             return page.frame_locator(MEETING_FRAME_SELECTOR)
+        container = _first_visible(page, MEETING_CONTAINER_SELECTORS)
+        if container is not None:
+            return container
         if not continued:
             button = _first_visible(page, CONTINUE_SELECTORS)
             if button is not None:
                 _require_corporate_session(page)
-                button.click(timeout=2_000)
-                continued = True
+                try:
+                    button.click(timeout=2_000)
+                    continued = True
+                except PlaywrightTimeoutError:
+                    pass
         _wait(cancel_event, 0.1)
     raise RuntimeError(
         "Телемост не показал экран подключения. Проверьте корпоративный вход "
@@ -326,7 +381,16 @@ def _join_telemost(
         # Real devices remain usable for manual enabling after the safe join.
         context.grant_permissions(["microphone", "camera"], origin="https://telemost.yandex.ru")
         page = context.pages[0] if context.pages else context.new_page()
-        page.goto(meeting_url, wait_until="domcontentloaded", timeout=15_000)
+        target_url = _meeting_navigation_url(meeting_url)
+        for attempt in range(2):
+            try:
+                page.goto(target_url, wait_until="domcontentloaded", timeout=15_000)
+                break
+            except PlaywrightTimeoutError:
+                if attempt == 1:
+                    raise
+                _check_cancel(cancel_event)
+                _report(status_callback, "Телемост: повторно загружаю страницу встречи…")
         page.bring_to_front()
         _report(status_callback, "Телемост: ожидаю экран подключения…")
         meeting = _wait_for_meeting_frame(page, cancel_event)
@@ -460,10 +524,19 @@ def run_lecture(lecture: Lecture, settings: dict | None = None, *,
                 if recording_callback is not None:
                     recording_callback(recorder.result())
             _report(status_callback, f"Идёт запись: {lecture.title}" if recording_enabled else f"Вы подключены: {lecture.title}")
+            disconnect_since = None
             while datetime.now(tz=lecture.ends_at.tzinfo) < lecture.ends_at:
                 _check_cancel(cancel_event)
-                if page.is_closed() or _first_visible(meeting, JOINED_SELECTORS) is None:
+                if page.is_closed():
                     raise RuntimeError("Соединение с Телемостом прервано.")
+                if _first_visible(meeting, JOINED_SELECTORS) is None:
+                    now_monotonic = time.monotonic()
+                    if disconnect_since is None:
+                        disconnect_since = now_monotonic
+                    elif now_monotonic - disconnect_since >= DISCONNECT_GRACE_SECONDS:
+                        raise RuntimeError("Соединение с Телемостом прервано.")
+                else:
+                    disconnect_since = None
                 if recorder is not None:
                     recorder.check()
                 if recorder is not None and visibility_callback is not None:

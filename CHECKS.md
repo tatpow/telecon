@@ -1,5 +1,40 @@
 # Проверки Телекона
 
+## Телемост: CallKit Shadow DOM и skip_app=1 — 25 декабря 2026
+
+- Живая проверка в чистом временном профиле Playwright на `https://telemost.yandex.ru/j/63315306026852`
+  подтвердила две причины сбоя автоматического подключения:
+  1. Страница встречи запускала `telemost://https//telemost.yandex.ru/j/…` через скрытый iframe
+     (`MeetingDesktopAppDeeplink.register`), вызывая системный запрос открытия приложения / Microsoft Store,
+     если в URL отсутствует параметр `skip_app=1`.
+  2. Телемост перешёл с `<iframe src=".../private-join/...">` на `fetch`-запрос
+     `private-join/...&callkit_bootstrap=1` и монтирует интерфейс в Shadow DOM-контейнер
+     `[data-telemost-callkit-container]`. Кнопка «Продолжить в браузере» получила
+     `data-testid="meeting-continue-in-browser-continue"`; ошибка устройств также может выводиться
+     с заголовком «Включить видео или микрофон не удалось».
+- В `integrations.py` добавлен `skip_app=1` для перехода на встречу (`_meeting_navigation_url`,
+  без изменения `prepare_browser_profile`), поддержка `[data-telemost-callkit-container]`
+  с запасным `[data-telemost-call-kit-bridge]` и сохранением legacy iframe, обновлён `CONTINUE_SELECTORS`,
+  добавлены `aria-label`/текстовые запасные селекторы внутри области встречи, redirect `307` с
+  `mic=off&camera=off` для `fetch`/`xhr` bootstrap-запроса, обработка нового текста ошибки устройств,
+  повторная загрузка страницы при `PlaywrightTimeoutError`, повтор клика «Продолжить в браузере»
+  и grace-буфер `12` секунд перед обрывом при кратковременном пропадании панели управления.
+- Проверки:
+  - `python -m py_compile integrations.py tests/test_integrations.py` — успешно.
+  - `python -m unittest tests.test_integrations -v` — 34/34 успешно (добавлено 10 регрессий).
+  - Независимые от `imageio_ffmpeg` тесты (`test_app`, `test_scheduler`, `test_storage_scheduler`,
+    `test_optional_recording`, `test_platforms`, `test_power`, `test_notifications`, `test_tray`,
+    `test_ui_document`, `test_recording_names`) — 102/102 успешно.
+  - Живая headless-проверка против `https://telemost.yandex.ru/j/63315306026852` во временном профиле
+    (без входа в лекцию): `telemost://` — 0 запросов, контейнер `[data-telemost-callkit-container]` найден,
+    `_mute_devices_stably` подтвердил выключенные микрофон и камеру, `enter-conference-button` виден,
+    гостевой заголовок «Войдите в аккаунт» по-прежнему блокирует автоподключение.
+  - Живой сквозной вход `_join_telemost` на тестовой ссылке `https://telemost.yandex.ru/j/45206626179550`
+    в локальном профиле — успешно: `skip_app=1`, микрофон и камера выключены, `end-call-alt-button` видна,
+    закрытие браузера без ошибок.
+- Ограничения среды: в глобальном Python 3.13 отсутствует `imageio_ffmpeg`, поэтому 28 тестов записи,
+  зависящих от него, не запускались. Сборка EXE/установщика и CI не выполнялись.
+
 ## Linux installers: libatomic.so.1 — 27 октября 2026
 
 - В присланном логе DEB успешно устанавливается в чистом Ubuntu-контейнере,
