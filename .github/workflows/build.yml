@@ -179,40 +179,45 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download checked installers
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: Installers-*
-          path: release-assets
+          path: ${{ runner.temp }}/release-assets
           merge-multiple: true
       - name: Download checked portable archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: Portable-*
-          path: release-assets
+          path: ${{ runner.temp }}/release-assets
           merge-multiple: true
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
           shopt -s nullglob
           files=(
-            release-assets/*-Setup.exe
-            release-assets/*.zip
-            release-assets/*.tar.gz
-            release-assets/*.deb
-            release-assets/*.rpm
-            release-assets/*.dmg
-            release-assets/*.pkg
+            "$ASSETS_DIR"/*-Setup.exe
+            "$ASSETS_DIR"/*.zip
+            "$ASSETS_DIR"/*.tar.gz
+            "$ASSETS_DIR"/*.deb
+            "$ASSETS_DIR"/*.rpm
+            "$ASSETS_DIR"/*.dmg
+            "$ASSETS_DIR"/*.pkg
           )
           if (( ${#files[@]} == 0 )); then
             echo "No checked release assets found." >&2
             exit 1
           fi
           ls -lh "${files[@]}"
-          flags=(--verify-tag --generate-notes --title "$TAG")
+          flags=(--repo "$GH_REPO" --verify-tag --generate-notes --title "$TAG")
           if [[ "$TAG" =~ [0-9](a|b|rc)[0-9]*$ ]]; then
             flags+=(--prerelease)
           fi

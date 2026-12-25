@@ -14,6 +14,9 @@
 - Локально проверены: разбор YAML (`yaml.safe_load`), `py_compile`, а также 63/63 unit-тестов
   (`test_build_windows`, `test_build_desktop`, `test_posix_installers`, `test_installer`, `test_integrations`).
   Фактическая публикация GitHub Release будет подтверждена при отправке первого тега `v0.5.1`.
+- Исправлена ошибка `fatal: not a git repository` в шаге `Publish GitHub Release`:
+  в job `release` добавлен pinned `actions/checkout`, передан `GH_REPO` / `--repo "$GH_REPO"`
+  в `gh release create`, а артефакты скачиваются в `${{ runner.temp }}/release-assets` вне дерева git.
 
 ## Телемост: CallKit Shadow DOM и skip_app=1 — 25 декабря 2026
 

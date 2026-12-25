@@ -39,6 +39,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("needs: package", workflow)
         self.assertIn("if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')", workflow)
         self.assertRegex(workflow, r"uses:\s+actions/download-artifact@[0-9a-f]{40}\b")
+        release_job = workflow.split("\n  release:\n", 1)[1]
+        self.assertRegex(release_job, r"uses:\s+actions/checkout@[0-9a-f]{40}\b")
+        self.assertIn("GH_REPO: ${{ github.repository }}", release_job)
+        self.assertIn('--repo "$GH_REPO"', release_job)
         self.assertIn('gh release create "$TAG"', workflow)
         self.assertIn("--verify-tag", workflow)
 
